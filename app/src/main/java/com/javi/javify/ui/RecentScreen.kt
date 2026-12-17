@@ -68,25 +68,23 @@ fun LazyGridScope.recentItems(
 ) {
     item(span = { GridItemSpan(maxLineSpan) }) {
         var confirmClear by remember { mutableStateOf(false) }
-        Column {
-            SectionTitle(
-                "Recientes",
-                if (songsTab) "Canciones de las emisoras que dicen qué suena"
-                else "Las últimas emisoras que has escuchado",
-                onMore = if (songsTab && songs.isNotEmpty()) ({ confirmClear = true }) else null,
-                moreLabel = "Borrar",
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilterChip(
+                selected = !songsTab, onClick = { onTab(false) },
+                label = { Text("Emisoras") }, shape = CircleShape,
             )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = !songsTab, onClick = { onTab(false) },
-                    label = { Text("Emisoras") }, shape = CircleShape,
-                )
-                FilterChip(
-                    selected = songsTab, onClick = { onTab(true) },
-                    label = { Text(if (songs.isEmpty()) "Canciones" else "Canciones · ${songs.size}") },
-                    shape = CircleShape,
-                )
+            FilterChip(
+                selected = songsTab, onClick = { onTab(true) },
+                label = { Text(if (songs.isEmpty()) "Canciones" else "Canciones · ${songs.size}") },
+                shape = CircleShape,
+            )
+            Spacer(Modifier.weight(1f))
+            if (songsTab && songs.isNotEmpty()) {
+                TextButton(onClick = { confirmClear = true }) { Text("Borrar") }
             }
         }
         if (confirmClear) {

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -31,8 +30,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.History
@@ -41,6 +38,17 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import com.javi.javify.data.PlayedSong
 import androidx.compose.material3.TextButton
@@ -64,7 +72,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -122,31 +129,29 @@ fun JavifyScreen(
     onPlaylistOpened: () -> Unit = {},
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var showFavorites by rememberSaveable { mutableStateOf(false) }
-    var showRecent by rememberSaveable { mutableStateOf(false) }
-    var showPlaylists by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(HomeTab.HOME) }
+    val showFavorites = tab == HomeTab.FAVORITES
+    val showRecent = tab == HomeTab.RECENT
+    val showPlaylists = tab == HomeTab.PLAYLISTS
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     val playlist = playlists.lists.firstOrNull { it.id == playlistId }.takeIf { showPlaylists }
     LaunchedEffect(openPlaylist) {
         if (openPlaylist != null) {
-            showPlaylists = true
-            showFavorites = false
-            showRecent = false
+            tab = HomeTab.PLAYLISTS
             expanded = false
             playlistId = openPlaylist
             onPlaylistOpened()
         }
     }
-    // Cada lista abierta empieza arriba, y al volver el inicio sigue por donde estaba.
-    val homeScroll = rememberLazyGridState()
+    // Cada pestaña recuerda por dónde iba; cada lista abierta empieza arriba.
+    val tabScroll = HomeTab.entries.associateWith { key(it) { rememberLazyGridState() } }
+    val scope = rememberCoroutineScope()
     val detailScroll = remember(playlistId) { LazyGridState() }
     var recentSongsTab by rememberSaveable { mutableStateOf(false) }
     var showPicker by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf(StationSort.POPULAR) }
     val pickGenre: (Genre) -> Unit = {
-        showFavorites = false
-        showRecent = false
-        showPlaylists = false
+        tab = HomeTab.HOME
         showPicker = false
         onGenre(it)
     }
@@ -170,14 +175,17 @@ fun JavifyScreen(
         onStation(visible[next])
     }
 
+    // Barra de abajo (80 dp) más la zona de gestos del móvil.
+    val barsHeight = 80.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
     Box(Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
-            state = if (playlist != null) detailScroll else homeScroll,
+            state = if (playlist != null) detailScroll else tabScroll.getValue(tab),
             contentPadding = PaddingValues(
                 start = 20.dp, end = 20.dp,
-                bottom = if (hasPlayer) 120.dp else 32.dp,
+                bottom = barsHeight + if (hasPlayer) 104.dp else 24.dp,
             ),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -188,30 +196,24 @@ fun JavifyScreen(
                 return@LazyVerticalGrid
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
-                Header(themeMode, onThemeMode, onRefresh, alarmOn, onAlarm)
-            }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                QuickChips(
-                    showFavorites = showFavorites,
-                    favoriteCount = favorites.size,
-                    onFavorites = {
-                        showFavorites = !showFavorites
-                        showRecent = false
-                        showPlaylists = false
-                    },
-                    showRecent = showRecent,
-                    onRecent = {
-                        showRecent = !showRecent
-                        showFavorites = false
-                        showPlaylists = false
-                    },
-                    showPlaylists = showPlaylists,
-                    onPlaylists = {
-                        showPlaylists = !showPlaylists
-                        playlistId = null
-                        showFavorites = false
-                        showRecent = false
-                    },
+                val subtitle = when (tab) {
+                    HomeTab.HOME -> null
+                    HomeTab.FAVORITES -> when (favorites.size) {
+                        0 -> "Aún no tienes ninguna"
+                        1 -> "1 emisora guardada en tu móvil"
+                        else -> "${favorites.size} emisoras guardadas en tu móvil"
+                    }
+                    HomeTab.RECENT ->
+                        if (recentSongsTab) "Canciones que han sonado"
+                        else "Últimas emisoras escuchadas"
+                    HomeTab.PLAYLISTS -> "Importadas de YouTube"
+                }
+                Header(
+                    title = if (tab == HomeTab.HOME) null else tab.label,
+                    subtitle = subtitle,
+                    themeMode, onThemeMode,
+                    onRefresh = onRefresh.takeIf { tab == HomeTab.HOME },
+                    alarmOn, onAlarm,
                 )
             }
             if (showPlaylists) {
@@ -254,13 +256,6 @@ fun JavifyScreen(
             }
 
             if (showFavorites) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    SectionTitle(
-                        "Tus favoritas",
-                        if (favorites.isEmpty()) "Aún no tienes ninguna"
-                        else "${favorites.size} ${if (favorites.size == 1) "emisora guardada" else "emisoras guardadas"} en tu móvil",
-                    )
-                }
                 player.error?.let { message ->
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
@@ -288,7 +283,7 @@ fun JavifyScreen(
 
             if (favorites.isNotEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    SectionTitle("Tus favoritas", "Siempre a mano", onMore = { showFavorites = true })
+                    SectionTitle("Tus favoritas", "Siempre a mano", onMore = { tab = HomeTab.FAVORITES })
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     LazyRow(
@@ -412,15 +407,28 @@ fun JavifyScreen(
             }
         }
 
-        if (hasPlayer) {
-            MiniPlayer(
-                player = player,
-                favicon = current?.faviconUrl,
-                onTogglePlay = onTogglePlay,
-                onOpen = { expanded = true },
-                extras = extras,
-                playlistActions = playlistActions,
-                modifier = Modifier.align(Alignment.BottomCenter),
+        Column(Modifier.align(Alignment.BottomCenter)) {
+            if (hasPlayer) {
+                MiniPlayer(
+                    player = player,
+                    favicon = current?.faviconUrl,
+                    onTogglePlay = onTogglePlay,
+                    onOpen = { expanded = true },
+                    extras = extras,
+                    playlistActions = playlistActions,
+                )
+            }
+            BottomBar(
+                selected = tab,
+                onSelect = { selected ->
+                    if (selected != tab) {
+                        tab = selected
+                    } else {
+                        // Tocar la pestaña en la que ya estás: sale de la lista abierta o sube arriba.
+                        if (playlist != null) playlistId = null
+                        else scope.launch { tabScroll.getValue(tab).animateScrollToItem(0) }
+                    }
+                },
             )
         }
 
@@ -454,17 +462,13 @@ fun JavifyScreen(
     }
     if (showPicker) {
         GenrePickerSheet(
-            selected = if (showFavorites || showRecent || showPlaylists) null else ui.genre,
+            selected = ui.genre,
             onPick = pickGenre,
             onDismiss = { showPicker = false },
         )
     }
-    BackHandler(enabled = showPlaylists && !expanded) {
-        if (playlist != null) playlistId = null else showPlaylists = false
-    }
-    BackHandler(enabled = (showFavorites || showRecent) && !expanded) {
-        showFavorites = false
-        showRecent = false
+    BackHandler(enabled = tab != HomeTab.HOME && !expanded) {
+        if (playlist != null) playlistId = null else tab = HomeTab.HOME
     }
     BackHandler(enabled = expanded) { expanded = false }
 }
@@ -567,9 +571,12 @@ private fun Modifier.layoutBleed(): Modifier = this.then(
 
 @Composable
 private fun Header(
+    /** Nombre de la pestaña, o null en Inicio (que saluda). */
+    title: String?,
+    subtitle: String?,
     themeMode: ThemeMode,
     onThemeMode: (ThemeMode) -> Unit,
-    onRefresh: () -> Unit,
+    onRefresh: (() -> Unit)?,
     alarmOn: Boolean,
     onAlarm: () -> Unit,
 ) {
@@ -579,7 +586,7 @@ private fun Header(
         else -> "Buenas noches"
     }
     Row(
-        Modifier.fillMaxWidth().padding(top = 12.dp),
+        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = if (subtitle != null) 8.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
@@ -594,7 +601,13 @@ private fun Header(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
             )
-            Text(greeting, style = MaterialTheme.typography.headlineMedium)
+            Text(title ?: greeting, style = MaterialTheme.typography.headlineMedium)
+            if (subtitle != null) {
+                Text(
+                    subtitle, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         IconButton(onClick = onAlarm) {
             Icon(
@@ -603,78 +616,42 @@ private fun Header(
                 tint = if (alarmOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
         }
-        IconButton(onClick = onRefresh) {
-            Icon(Icons.Rounded.Refresh, contentDescription = "Recargar")
+        if (onRefresh != null) {
+            IconButton(onClick = onRefresh) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Recargar")
+            }
         }
         ThemeMenu(themeMode, onThemeMode)
     }
 }
 
-/** Accesos rápidos: favoritas, recientes y mis listas (la sección se cambia con la tarjeta de debajo). */
+/** Pestañas de la barra de abajo. */
+enum class HomeTab(val label: String, val icon: ImageVector) {
+    HOME("Inicio", Icons.Rounded.Home),
+    FAVORITES("Favoritas", Icons.Rounded.Favorite),
+    RECENT("Recientes", Icons.Rounded.History),
+    PLAYLISTS("Mis listas", Icons.AutoMirrored.Rounded.QueueMusic),
+}
+
 @Composable
-private fun QuickChips(
-    showFavorites: Boolean,
-    favoriteCount: Int,
-    onFavorites: () -> Unit,
-    showRecent: Boolean,
-    onRecent: () -> Unit,
-    showPlaylists: Boolean,
-    onPlaylists: () -> Unit,
-) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-    ) {
-        FilterChip(
-            selected = showFavorites,
-            onClick = onFavorites,
-            label = { Text(if (favoriteCount > 0) "Favoritas · $favoriteCount" else "Favoritas") },
-            leadingIcon = {
-                Icon(
-                    if (showFavorites || favoriteCount > 0) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    contentDescription = null,
-                    tint = if (showFavorites) Color.White else FavoriteColor,
-                    modifier = Modifier.size(18.dp),
-                )
-            },
-            shape = CircleShape,
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = FavoriteColor,
-                selectedLabelColor = Color.White,
-            ),
-        )
-        FilterChip(
-            selected = showRecent,
-            onClick = onRecent,
-            label = { Text("Recientes") },
-            leadingIcon = {
-                Icon(
-                    Icons.Rounded.History, null, modifier = Modifier.size(18.dp),
-                    tint = if (showRecent) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                )
-            },
-            shape = CircleShape,
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-            ),
-        )
-        FilterChip(
-            selected = showPlaylists,
-            onClick = onPlaylists,
-            label = { Text("Mis listas") },
-            leadingIcon = {
-                Icon(
-                    Icons.AutoMirrored.Rounded.QueueMusic, null, modifier = Modifier.size(18.dp),
-                    tint = if (showPlaylists) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                )
-            },
-            shape = CircleShape,
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-            ),
-        )
+private fun BottomBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
+        HomeTab.entries.forEach { tab ->
+            NavigationBarItem(
+                selected = tab == selected,
+                onClick = { onSelect(tab) },
+                icon = { Icon(tab.icon, contentDescription = null) },
+                label = { Text(tab.label, maxLines = 1) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = colors.onPrimary,
+                    selectedTextColor = colors.primary,
+                    indicatorColor = colors.primary,
+                    unselectedIconColor = colors.onSurfaceVariant,
+                    unselectedTextColor = colors.onSurfaceVariant,
+                ),
+            )
+        }
     }
 }
 
@@ -877,8 +854,7 @@ private fun MiniPlayer(
         color = MaterialTheme.colorScheme.surfaceVariant,
         shadowElevation = 12.dp,
         modifier = modifier
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
             .fillMaxWidth(),
     ) {
         Column {

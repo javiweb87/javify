@@ -88,7 +88,6 @@ fun LazyGridScope.playlistItems(
     onOpen: (Playlist) -> Unit,
     actions: PlaylistActions,
 ) {
-    item(span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Mis listas", "Importadas de YouTube") }
     if (ui.lists.isEmpty()) {
         item(span = { GridItemSpan(maxLineSpan) }) { EmptyPlaylists() }
     }
