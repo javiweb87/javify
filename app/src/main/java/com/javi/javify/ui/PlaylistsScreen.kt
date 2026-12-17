@@ -44,7 +44,22 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.javi.javify.data.Playlist
 import com.javi.javify.data.Track
+import com.javi.javify.data.YouTubeLink
 import com.javi.javify.playback.PlayerConnection
 
 /** Lo que la pantalla puede hacer con las listas. */
@@ -69,6 +85,7 @@ class PlaylistActions(
     val onAdd: () -> Unit = {},
     val onPlay: (Playlist, Track?, shuffle: Boolean) -> Unit = { _, _, _ -> },
     val onRefresh: (Playlist) -> Unit = {},
+    val onRename: (Playlist, String) -> Unit = { _, _ -> },
     val onDelete: (Playlist) -> Unit = {},
     val onSkip: (Int) -> Unit = {},
     val onSeek: (Long) -> Unit = {},
@@ -80,6 +97,13 @@ data class PlaylistsUi(
     val unavailable: Set<String> = emptySet(),
     val refreshing: String? = null,
 )
+
+/** La cola guarda el nombre que tenía la lista al empezar a sonar: aquí se pone el de ahora. */
+fun PlayerConnection.State.withListNames(lists: List<Playlist>): PlayerConnection.State {
+    val track = track ?: return this
+    val name = lists.firstOrNull { it.id == track.id.playlistId }?.title ?: return this
+    return copy(track = track.copy(playlistName = name))
+}
 
 /** Vista «Mis listas». */
 fun LazyGridScope.playlistItems(
@@ -156,17 +180,22 @@ private fun TitleAndSubtitle(
     }
 }
 
-/** Actualizar o eliminar una lista. */
+/** Renombrar, actualizar o quitar una lista. */
 @Composable
 private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistActions) {
     var open by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
+    var rename by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }, enabled = !refreshing) {
             if (refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
             else Icon(Icons.Rounded.MoreVert, contentDescription = "Opciones de ${list.title}")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text("Cambiar nombre") }, onClick = {
+                open = false
+                rename = true
+            })
             DropdownMenuItem(text = { Text("Actualizar desde YouTube") }, onClick = {
                 open = false
                 actions.onRefresh(list)
@@ -176,6 +205,9 @@ private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistA
                 confirm = true
             })
         }
+    }
+    if (rename) {
+        RenameDialog(list, onRename = { actions.onRename(list, it) }, onDismiss = { rename = false })
     }
     if (confirm) {
         AlertDialog(
@@ -192,6 +224,57 @@ private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistA
         )
     }
 }
+
+@Composable
+private fun RenameDialog(list: Playlist, onRename: (String) -> Unit, onDismiss: () -> Unit) {
+    // Todo seleccionado: al escribir se sustituye el nombre anterior.
+    var text by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(list.title, TextRange(0, list.title.length)))
+    }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    val save = {
+        if (text.text.isNotBlank()) {
+            onRename(text.text)
+            onDismiss()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cambiar nombre") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { if (it.text.length <= MAX_NAME || it.text.length < text.text.length) text = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Solo cambia en Javify, no en YouTube.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (list.customTitle != null) {
+                    TextButton(onClick = {
+                        onRename("")
+                        onDismiss()
+                    }) { Text("Volver al nombre de YouTube") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = save, enabled = text.text.isNotBlank()) { Text("Guardar") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
+    )
+}
+
+private const val MAX_NAME = 80
 
 @Composable
 private fun EmptyPlaylists() {
@@ -330,7 +413,10 @@ private fun longDuration(sec: Long): String {
 @Composable
 fun AddPlaylistSheet(
     state: PlaylistsViewModel.AddState,
+    /** Listas que ya están en Javify. */
+    saved: Set<String>,
     onText: (String) -> Unit,
+    onToggle: (String) -> Unit,
     onImport: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -342,9 +428,9 @@ fun AddPlaylistSheet(
         containerColor = colors.surface,
     ) {
         Column(Modifier.padding(horizontal = 20.dp).navigationBarsPadding().imePadding().padding(bottom = 16.dp)) {
-            Text("Añadir lista de YouTube", style = MaterialTheme.typography.headlineSmall)
+            Text("Añadir listas de YouTube", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "La lista tiene que ser pública u oculta, no privada.",
+                "Pega un enlace o un texto con varios: listas, canales o búsquedas.",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
             )
             Spacer(Modifier.height(16.dp))
@@ -352,8 +438,8 @@ fun AddPlaylistSheet(
                 value = state.text,
                 onValueChange = onText,
                 enabled = !importing,
-                singleLine = true,
-                placeholder = { Text("Pega aquí el enlace") },
+                maxLines = 3,
+                placeholder = { Text("Pega aquí el enlace o el texto") },
                 trailingIcon = {
                     if (state.text.isNotEmpty() && !importing) {
                         IconButton(onClick = { onText("") }) { Icon(Icons.Rounded.Close, "Borrar enlace") }
@@ -363,7 +449,11 @@ fun AddPlaylistSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(14.dp))
-            if (state.searching) {
+            if (state.groups.isNotEmpty()) {
+                FoundLists(state, saved, onToggle, Modifier.weight(1f, fill = false))
+                Spacer(Modifier.height(14.dp))
+            }
+            if (state.searching && state.groups.isEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(12.dp))
@@ -406,18 +496,121 @@ fun AddPlaylistSheet(
             }
             Button(
                 onClick = onImport,
-                enabled = state.preview != null && !importing,
+                enabled = (state.preview != null || state.selected.isNotEmpty()) && !importing,
                 shape = CircleShape,
                 modifier = Modifier.fillMaxWidth().height(50.dp),
             ) {
                 if (importing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                else Text("Importar", style = MaterialTheme.typography.titleSmall)
+                else Text(
+                    when {
+                        state.groups.isEmpty() -> "Importar"
+                        state.selected.isEmpty() -> "Marca las que quieras"
+                        state.selected.size == 1 -> "Importar 1 lista"
+                        else -> "Importar ${state.selected.size} listas"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                )
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                "También: en YouTube, Compartir › Javify",
+                state.progress?.takeIf { it.isNotEmpty() } ?: "También: en YouTube, Compartir › Javify",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/** Lo encontrado en cada enlace del texto, con casillas para elegir. */
+@Composable
+private fun FoundLists(
+    state: PlaylistsViewModel.AddState,
+    saved: Set<String>,
+    onToggle: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        state.groups.forEach { group ->
+            val direct = group.link is YouTubeLink.ListLink
+            if (!direct || group.lists.isNullOrEmpty()) {
+                Text(
+                    group.title.ifEmpty { "Lista de YouTube" }, style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 12.dp),
+                )
+                Text(
+                    when {
+                        group.lists == null -> "Buscando…"
+                        group.error != null -> group.error
+                        group.lists.isEmpty() -> "No he encontrado listas aquí."
+                        group.link is YouTubeLink.ChannelLink -> "Listas de este canal"
+                        else -> "Listas que salen en esta búsqueda"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (group.error != null) colors.secondary else colors.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
+            var all by remember(group.link) { mutableStateOf(false) }
+            val lists = group.lists.orEmpty()
+            lists.take(if (all) lists.size else SHOWN).forEach { option ->
+                FoundRow(
+                    option, checked = option.id in state.selected, isSaved = option.id in saved,
+                    enabled = state.progress == null, onToggle = { onToggle(option.id) },
+                )
+            }
+            if (!all && lists.size > SHOWN) {
+                TextButton(onClick = { all = true }) { Text("Ver ${lists.size - SHOWN} más") }
+            }
+        }
+        if (state.ignored > 0) {
+            Text(
+                if (state.ignored == 1) "Hay 1 enlace que no es de una lista y no se usa."
+                else "Hay ${state.ignored} enlaces que no son de listas y no se usan.",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+    }
+}
+
+/** Listas que se enseñan de cada canal o búsqueda antes de «Ver más». */
+private const val SHOWN = 5
+
+@Composable
+private fun FoundRow(
+    option: PlaylistsViewModel.Option,
+    checked: Boolean,
+    isSaved: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .toggleable(checked || isSaved, enabled = enabled && !isSaved, role = Role.Checkbox) { onToggle() }
+            .alpha(if (isSaved) 0.5f else 1f)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked || isSaved, onCheckedChange = null, enabled = enabled && !isSaved)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                option.customTitle ?: option.title, style = MaterialTheme.typography.titleSmall,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                listOfNotNull(
+                    "Ya la tienes".takeIf { isSaved },
+                    songCount(option.count.toInt()).takeIf { option.count > 0 },
+                    option.author,
+                    option.title.takeIf { option.customTitle != null && it != option.customTitle },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
     }

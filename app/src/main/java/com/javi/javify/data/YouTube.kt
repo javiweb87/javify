@@ -1,14 +1,21 @@
 package com.javi.javify.data
 
+import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.channel.ChannelInfo
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
+import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem
+import org.schabi.newpipe.extractor.search.SearchInfo
+import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -46,13 +53,6 @@ object YouTube {
     private val cache = ConcurrentHashMap<String, Audio>()
     private val locks = ConcurrentHashMap<String, Any>()
 
-    private val LIST_ID = Regex("[?&]list=([A-Za-z0-9_-]{10,})")
-    private val SITE = Regex("(^|[/.\\s])(youtube\\.com|youtu\\.be)/", RegexOption.IGNORE_CASE)
-
-    /** Id de la lista dentro de un enlace (o de un texto compartido que lo contenga), o null. */
-    fun playlistId(text: String): String? =
-        if (SITE.containsMatchIn(text)) LIST_ID.find(text)?.groupValues?.get(1) else null
-
     /** Las mezclas automáticas (RD…) no son listas de verdad: cambian para cada persona. */
     fun isMix(id: String) = id.startsWith("RD")
 
@@ -61,6 +61,32 @@ object YouTube {
         val info = PlaylistInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/playlist?list=$id")
         return Preview(id, info.name, info.streamCount, info)
     }
+
+    /** Una lista encontrada en un canal o en una búsqueda. [count] es 0 si YouTube no lo dice. */
+    data class Found(val id: String, val title: String, val author: String?, val count: Long)
+
+    /** Las listas públicas de un canal (la primera página, unas 30). */
+    fun channelLists(url: String): List<Found> {
+        ready
+        val tab = ChannelInfo.getInfo(ServiceList.YouTube, url).tabs
+            .firstOrNull { ChannelTabs.PLAYLISTS in it.contentFilters } ?: return emptyList()
+        return found(ChannelTabInfo.getInfo(ServiceList.YouTube, tab).relatedItems)
+    }
+
+    /** Las primeras listas (unas 20) que salen al buscar [query]. */
+    fun searchLists(query: String): List<Found> {
+        ready
+        val handler = ServiceList.YouTube.searchQHFactory
+            .fromQuery(query, listOf(YoutubeSearchQueryHandlerFactory.PLAYLISTS), "")
+        return found(SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems)
+    }
+
+    private fun found(items: List<InfoItem>): List<Found> =
+        items.filterIsInstance<PlaylistInfoItem>().mapNotNull { item ->
+            val id = Regex("[?&]list=([A-Za-z0-9_-]{10,})").find(item.url)?.groupValues?.get(1)
+            if (id == null || isMix(id)) null
+            else Found(id, item.name, item.uploaderName?.ifBlank { null }, item.streamCount.coerceAtLeast(0))
+        }.distinctBy { it.id }
 
     /** Carga todas las páginas (de 100 en 100). */
     fun import(preview: Preview, addedAt: Long, onProgress: (Int) -> Unit = {}): Playlist {

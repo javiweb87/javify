@@ -7,9 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.javi.javify.data.Playlist
 import com.javi.javify.data.Playlists
 import com.javi.javify.data.YouTube
+import com.javi.javify.data.YouTubeLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,11 +19,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.IOException
 
-/** Importar, actualizar y borrar listas de YouTube. */
+/** Importar, actualizar, renombrar y borrar listas de YouTube. */
 class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Hoja «Añadir lista». */
@@ -33,6 +37,31 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
         /** Canciones leídas hasta ahora, o null si no se está importando. */
         val imported: Int? = null,
         val error: String? = null,
+        /** Con varios enlaces (o un canal o una búsqueda): lo encontrado en cada uno, para elegir. */
+        val groups: List<Group> = emptyList(),
+        val selected: Set<String> = emptySet(),
+        /** Al importar varias: «Importando 2 de 5 · Nombre». */
+        val progress: String? = null,
+        /** Enlaces del texto que no son de listas, canales ni búsquedas. */
+        val ignored: Int = 0,
+    )
+
+    /** Lo que ha salido de un enlace. [lists] es null mientras se busca. */
+    data class Group(
+        val link: YouTubeLink,
+        val title: String,
+        val lists: List<Option>? = null,
+        val error: String? = null,
+    )
+
+    data class Option(
+        val id: String,
+        val title: String,
+        /** Nombre que llevaba en el texto pegado; se usa como nombre en Javify. */
+        val customTitle: String? = null,
+        val author: String? = null,
+        val count: Long = 0,
+        val preview: YouTube.Preview? = null,
     )
 
     private val store = Playlists.get(app)
@@ -73,14 +102,21 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
         job?.cancel()
         _add.value = AddState(open = true, text = text)
         if (text.isBlank()) return
-        val id = YouTube.playlistId(text)
-        if (id == null || YouTube.isMix(id)) {
+        val links = YouTubeLink.findAll(text)
+        val useful = links.filter { it !is YouTubeLink.OtherLink }
+        if (useful.isEmpty()) {
+            val mix = links.any { it is YouTubeLink.OtherLink && it.isMix }
             _add.update {
                 it.copy(
-                    error = if (id == null) "Ese enlace no es de una lista de YouTube."
-                    else "Es una mezcla automática de YouTube, no una lista guardada."
+                    error = if (mix) "Es una mezcla automática de YouTube, no una lista guardada."
+                    else "Ahí no hay ningún enlace a una lista de YouTube."
                 )
             }
+            return
+        }
+        val id = (useful.singleOrNull() as? YouTubeLink.ListLink)?.id
+        if (id == null) {
+            findMany(useful, ignored = links.size - useful.size)
             return
         }
         _add.update { it.copy(searching = true) }
@@ -98,8 +134,134 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Importa la lista encontrada y, al acabar, llama a [onDone] con su id. */
+    private fun findMany(links: List<YouTubeLink>, ignored: Int) {
+        val groups = links.map { link ->
+            val title = when (link) {
+                is YouTubeLink.ChannelLink -> link.label ?: "Canal ${link.url.substringAfterLast('/')}"
+                is YouTubeLink.SearchLink -> link.label ?: "Búsqueda: ${link.query}"
+                else -> link.label.orEmpty()
+            }
+            Group(link, title)
+        }
+        _add.update { it.copy(searching = true, groups = groups, ignored = ignored) }
+        job = viewModelScope.launch {
+            delay(300)
+            // De tres en tres, para no saturar a YouTube.
+            val gate = Semaphore(3)
+            coroutineScope {
+                groups.forEachIndexed { i, group ->
+                    launch {
+                        val done = gate.withPermit {
+                            try {
+                                group.copy(lists = runInterruptible(Dispatchers.IO) { options(group.link) })
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "No pude leer ${group.link}", e)
+                                group.copy(lists = emptyList(), error = explain(e))
+                            }
+                        }
+                        _add.update { state ->
+                            // Las listas enlazadas van marcadas; las de canales y búsquedas, a elegir.
+                            val mark = if (group.link is YouTubeLink.ListLink) {
+                                done.lists.orEmpty().map { it.id }.filterNot(::isSaved)
+                            } else emptyList()
+                            state.copy(
+                                groups = state.groups.toMutableList().also { it[i] = done },
+                                selected = state.selected + mark,
+                            )
+                        }
+                    }
+                }
+            }
+            _add.update { it.copy(searching = false) }
+        }
+    }
+
+    private fun options(link: YouTubeLink): List<Option> = when (link) {
+        is YouTubeLink.ListLink -> {
+            val preview = YouTube.preview(link.id)
+            listOf(Option(link.id, preview.title, link.label, count = preview.count, preview = preview))
+        }
+        is YouTubeLink.ChannelLink -> YouTube.channelLists(link.url).map { Option(it.id, it.title, count = it.count) }
+        is YouTubeLink.SearchLink ->
+            YouTube.searchLists(link.query).map { Option(it.id, it.title, author = it.author, count = it.count) }
+        is YouTubeLink.OtherLink -> emptyList()
+    }
+
+    private fun isSaved(id: String) = playlists.value.any { it.id == id }
+
+    fun toggle(id: String) {
+        if (_add.value.progress != null) return
+        _add.update { it.copy(selected = if (id in it.selected) it.selected - id else it.selected + id, error = null) }
+    }
+
+    /** Importa las marcadas, una detrás de otra. Las que fallan se quedan marcadas para reintentar. */
+    private fun importSelected(onDone: (String) -> Unit) {
+        val state = _add.value
+        val chosen = state.groups.flatMap { it.lists.orEmpty() }.distinctBy { it.id }.filter { it.id in state.selected }
+        if (chosen.isEmpty() || state.progress != null) return
+        // Si aún estaba buscando en algún enlace, se deja de buscar.
+        job?.cancel()
+        _add.update {
+            it.copy(imported = 0, progress = "", error = null, searching = false, groups = it.groups.filter { g -> g.lists != null })
+        }
+        job = viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val saved = mutableListOf<String>()
+            val failed = mutableListOf<String>()
+            var lastError = ""
+            chosen.forEachIndexed { i, option ->
+                val name = option.customTitle ?: option.title
+                fun progress(songs: Int) = _add.update {
+                    if (it.progress == null) it
+                    else it.copy(progress = "Importando ${i + 1} de ${chosen.size} · $name" + if (songs > 0) " · $songs" else "")
+                }
+                progress(0)
+                try {
+                    val list = runInterruptible(Dispatchers.IO) {
+                        // Con la hora un poco menor cada vez, quedan en el orden del texto.
+                        YouTube.import(option.preview ?: YouTube.preview(option.id), now - i, ::progress)
+                    }
+                    if (list.tracks.isEmpty()) {
+                        lastError = "No tiene canciones que se puedan poner."
+                        failed += name
+                    } else {
+                        store.save(list.copy(customTitle = option.customTitle?.takeIf { it != list.youTubeTitle }))
+                        saved += list.id
+                        _add.update { it.copy(selected = it.selected - option.id) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "No pude importar ${option.id}", e)
+                    lastError = explain(e)
+                    failed += name
+                }
+            }
+            if (saved.isNotEmpty()) {
+                _message.value = if (saved.size == 1) "1 lista añadida" else "${saved.size} listas añadidas"
+            }
+            if (failed.isEmpty()) {
+                _add.value = AddState()
+                saved.singleOrNull()?.let(onDone)
+            } else {
+                _add.update {
+                    it.copy(
+                        imported = null, progress = null,
+                        error = "No he podido importar: ${failed.joinToString(", ")}. $lastError",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Importa lo encontrado; si es una sola lista, al acabar llama a [onDone] con su id. */
     fun import(onDone: (String) -> Unit) {
+        if (_add.value.groups.isNotEmpty()) {
+            importSelected(onDone)
+            return
+        }
         val preview = _add.value.preview ?: return
         if (_add.value.imported != null) return
         _add.update { it.copy(imported = 0, error = null) }
@@ -151,6 +313,19 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
                 explain(e)
             } finally {
                 _refreshing.value = null
+            }
+        }
+    }
+
+    fun rename(list: Playlist, name: String) {
+        viewModelScope.launch {
+            try {
+                store.rename(list.id, name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude cambiar el nombre de ${list.id}", e)
+                _message.value = "No se ha podido guardar el nombre."
             }
         }
     }

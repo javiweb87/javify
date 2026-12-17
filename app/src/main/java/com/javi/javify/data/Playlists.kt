@@ -26,10 +26,15 @@ data class Track(
 
 data class Playlist(
     val id: String,
-    val title: String,
+    /** Nombre que tiene en YouTube. */
+    val youTubeTitle: String,
     val tracks: List<Track>,
     val addedAt: Long,
+    /** Nombre puesto a mano, o null si usa el de YouTube. */
+    val customTitle: String? = null,
 ) {
+    val title: String get() = customTitle ?: youTubeTitle
+
     val durationSec: Long get() = tracks.sumOf { it.durationSec.coerceAtLeast(0) }
 }
 
@@ -65,21 +70,40 @@ class Playlists private constructor(context: Context) {
         _all.value
     }
 
-    /** Guarda una lista nueva o sustituye la que ya había con el mismo id. */
+    /**
+     * Guarda una lista nueva o sustituye la que ya había con el mismo id. Si a esa le
+     * habías cambiado el nombre, lo conserva.
+     */
     suspend fun save(playlist: Playlist) {
         load()
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                dir.mkdirs()
-                // Primero a un archivo temporal: si se corta a medias, no se pierde la anterior.
-                val tmp = File(dir, "${playlist.id}.tmp")
-                tmp.writeText(encode(playlist))
-                check(tmp.renameTo(file(playlist.id))) { "No se pudo guardar la lista" }
-                _all.update { list ->
-                    (list.filterNot { it.id == playlist.id } + playlist).sortedByDescending { it.addedAt }
-                }
+                val previous = _all.value.firstOrNull { it.id == playlist.id }
+                write(if (previous != null) playlist.copy(customTitle = previous.customTitle) else playlist)
                 _unavailable.update { it - playlist.tracks.map(Track::videoId).toSet() }
             }
+        }
+    }
+
+    /** Cambia el nombre solo en Javify; vacío (o el mismo de YouTube) vuelve al original. */
+    suspend fun rename(id: String, name: String) {
+        load()
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val list = _all.value.firstOrNull { it.id == id } ?: return@withLock
+                write(list.copy(customTitle = name.trim().takeIf { it.isNotEmpty() && it != list.youTubeTitle }))
+            }
+        }
+    }
+
+    private fun write(playlist: Playlist) {
+        dir.mkdirs()
+        // Primero a un archivo temporal: si se corta a medias, no se pierde la anterior.
+        val tmp = File(dir, "${playlist.id}.tmp")
+        tmp.writeText(encode(playlist))
+        check(tmp.renameTo(file(playlist.id))) { "No se pudo guardar la lista" }
+        _all.update { list ->
+            (list.filterNot { it.id == playlist.id } + playlist).sortedByDescending { it.addedAt }
         }
     }
 
@@ -99,7 +123,8 @@ class Playlists private constructor(context: Context) {
 
     private fun encode(p: Playlist): String = JSONObject()
         .put("id", p.id)
-        .put("title", p.title)
+        .put("title", p.youTubeTitle)
+        .put("name", p.customTitle)
         .put("addedAt", p.addedAt)
         .put("tracks", JSONArray().apply {
             p.tracks.forEach { t ->
@@ -116,7 +141,8 @@ class Playlists private constructor(context: Context) {
         val array = o.getJSONArray("tracks")
         return Playlist(
             id = o.getString("id"),
-            title = o.getString("title"),
+            youTubeTitle = o.getString("title"),
+            customTitle = o.optString("name").ifBlank { null },
             addedAt = o.getLong("addedAt"),
             tracks = (0 until array.length()).map { i ->
                 val t = array.getJSONObject(i)

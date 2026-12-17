@@ -38,6 +38,7 @@ import com.javi.javify.ui.JavifyTheme
 import com.javi.javify.ui.MainViewModel
 import com.javi.javify.ui.AddPlaylistSheet
 import com.javi.javify.ui.PlaylistActions
+import com.javi.javify.ui.withListNames
 import com.javi.javify.ui.PlaylistsUi
 import com.javi.javify.ui.PlaylistsViewModel
 import android.widget.Toast
@@ -151,6 +152,7 @@ class MainActivity : ComponentActivity() {
                         onAdd = { playlists.openAdd() },
                         onPlay = { list, track, shuffle -> player.playPlaylist(list.id, track?.videoId, shuffle) },
                         onRefresh = playlists::refresh,
+                        onRename = playlists::rename,
                         onDelete = { playlists.delete(it.id) },
                         onSkip = player::skipTrack,
                         onSeek = player::seekTo,
@@ -166,7 +168,7 @@ class MainActivity : ComponentActivity() {
                 var showAlarm by rememberSaveable { mutableStateOf(false) }
                 JavifyScreen(
                     ui = ui,
-                    player = playerState,
+                    player = playerState.withListNames(myLists),
                     themeMode = themeMode,
                     onThemeMode = { mode -> lifecycleScope.launch { themeSettings.set(mode) } },
                     onGenre = { genre ->
@@ -205,7 +207,9 @@ class MainActivity : ComponentActivity() {
                 if (addList.open) {
                     AddPlaylistSheet(
                         state = addList,
+                        saved = myLists.map { it.id }.toSet(),
                         onText = playlists::setText,
+                        onToggle = playlists::toggle,
                         onImport = { playlists.import { openPlaylist = it } },
                         onDismiss = playlists::closeAdd,
                     )
