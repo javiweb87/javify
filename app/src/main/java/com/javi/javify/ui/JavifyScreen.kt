@@ -135,6 +135,7 @@ fun JavifyScreen(
     val showPlaylists = tab == HomeTab.PLAYLISTS
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     val playlist = playlists.lists.firstOrNull { it.id == playlistId }.takeIf { showPlaylists }
+    val peek = playlists.search.peek.takeIf { showPlaylists && playlist == null }
     LaunchedEffect(openPlaylist) {
         if (openPlaylist != null) {
             tab = HomeTab.PLAYLISTS
@@ -146,7 +147,7 @@ fun JavifyScreen(
     // Cada pestaña recuerda por dónde iba; cada lista abierta empieza arriba.
     val tabScroll = HomeTab.entries.associateWith { key(it) { rememberLazyGridState() } }
     val scope = rememberCoroutineScope()
-    val detailScroll = remember(playlistId) { LazyGridState() }
+    val detailScroll = remember(playlistId, peek?.list?.id) { LazyGridState() }
     var recentSongsTab by rememberSaveable { mutableStateOf(false) }
     var showPicker by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf(StationSort.POPULAR) }
@@ -182,7 +183,7 @@ fun JavifyScreen(
     Box(Modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
-            state = if (playlist != null) detailScroll else tabScroll.getValue(tab),
+            state = if (playlist != null || peek != null) detailScroll else tabScroll.getValue(tab),
             contentPadding = PaddingValues(
                 start = 20.dp, end = 20.dp,
                 bottom = barsHeight + if (hasPlayer) 104.dp else 24.dp,
@@ -193,6 +194,10 @@ fun JavifyScreen(
         ) {
             if (playlist != null) {
                 playlistDetailItems(playlist, playlists, player, onBack = { playlistId = null }, playlistActions)
+                return@LazyVerticalGrid
+            }
+            if (peek != null) {
+                peekItems(peek, playlists, onOpen = { playlistId = it.id }, playlistActions)
                 return@LazyVerticalGrid
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -426,6 +431,7 @@ fun JavifyScreen(
                     } else {
                         // Tocar la pestaña en la que ya estás: sale de la lista abierta o sube arriba.
                         if (playlist != null) playlistId = null
+                        else if (peek != null) playlistActions.onPeek(null)
                         else scope.launch { tabScroll.getValue(tab).animateScrollToItem(0) }
                     }
                 },
@@ -468,7 +474,12 @@ fun JavifyScreen(
         )
     }
     BackHandler(enabled = tab != HomeTab.HOME && !expanded) {
-        if (playlist != null) playlistId = null else tab = HomeTab.HOME
+        when {
+            playlist != null -> playlistId = null
+            peek != null -> playlistActions.onPeek(null)
+            showPlaylists && playlists.search.query.isNotEmpty() -> playlistActions.onSearch("")
+            else -> tab = HomeTab.HOME
+        }
     }
     BackHandler(enabled = expanded) { expanded = false }
 }

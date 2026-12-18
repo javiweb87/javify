@@ -77,7 +77,13 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.javi.javify.data.Playlist
 import com.javi.javify.data.Track
+import com.javi.javify.data.YouTube
 import com.javi.javify.data.YouTubeLink
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.javi.javify.playback.PlayerConnection
 
 /** Lo que la pantalla puede hacer con las listas. */
@@ -87,6 +93,10 @@ class PlaylistActions(
     val onRefresh: (Playlist) -> Unit = {},
     val onRename: (Playlist, String) -> Unit = { _, _ -> },
     val onDelete: (Playlist) -> Unit = {},
+    val onSearch: (String) -> Unit = {},
+    val onRetrySearch: () -> Unit = {},
+    val onPeek: (YouTube.Found?) -> Unit = {},
+    val onAddFound: (YouTube.Found) -> Unit = {},
     val onSkip: (Int) -> Unit = {},
     val onSeek: (Long) -> Unit = {},
     val progress: () -> Pair<Long, Long> = { 0L to 0L },
@@ -96,6 +106,7 @@ data class PlaylistsUi(
     val lists: List<Playlist> = emptyList(),
     val unavailable: Set<String> = emptySet(),
     val refreshing: String? = null,
+    val search: PlaylistsViewModel.SearchState = PlaylistsViewModel.SearchState(),
 )
 
 /** La cola guarda el nombre que tenía la lista al empezar a sonar: aquí se pone el de ahora. */
@@ -112,6 +123,11 @@ fun LazyGridScope.playlistItems(
     onOpen: (Playlist) -> Unit,
     actions: PlaylistActions,
 ) {
+    item(key = "pl-search", span = { GridItemSpan(maxLineSpan) }) { SearchField(ui.search.query, actions.onSearch) }
+    if (ui.search.query.isNotBlank()) {
+        searchItems(ui, onOpen, actions)
+        return
+    }
     if (ui.lists.isEmpty()) {
         item(span = { GridItemSpan(maxLineSpan) }) { EmptyPlaylists() }
     }
@@ -133,6 +149,167 @@ fun LazyGridScope.playlistItems(
         }
     }
 }
+
+@Composable
+private fun SearchField(query: String, onQuery: (String) -> Unit) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQuery,
+        singleLine = true,
+        placeholder = { Text("Buscar listas en YouTube", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = { Icon(Icons.Rounded.Search, null) },
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onQuery("") }) { Icon(Icons.Rounded.Close, "Borrar búsqueda") }
+            }
+        },
+        shape = RoundedCornerShape(16.dp),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** Resultados del buscador. */
+private fun LazyGridScope.searchItems(ui: PlaylistsUi, onOpen: (Playlist) -> Unit, actions: PlaylistActions) {
+    val search = ui.search
+    item(key = "pl-status", span = { GridItemSpan(maxLineSpan) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (search.searching) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+            }
+            val count = search.results?.size ?: 0
+            Text(
+                when {
+                    search.error != null -> search.error
+                    search.results == null -> "Buscando en YouTube…"
+                    count == 0 -> "No he encontrado listas. Prueba con otras palabras."
+                    count == 1 -> "Listas de YouTube · 1 resultado"
+                    else -> "Listas de YouTube · $count resultados"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (search.error != null) MaterialTheme.colorScheme.secondary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            if (search.error != null) TextButton(onClick = actions.onRetrySearch) { Text("Reintentar") }
+        }
+    }
+    items(search.results.orEmpty(), key = { "yt-" + it.id }, span = { GridItemSpan(maxLineSpan) }) { found ->
+        val saved = ui.lists.firstOrNull { it.id == found.id }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { if (saved != null) onOpen(saved) else actions.onPeek(found) }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StationCover(found.title, null, Modifier.size(56.dp), corner = 12.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    found.title, style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    found.subtitle(), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            when {
+                saved != null -> Text(
+                    "✓ Añadida", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                found.id in search.adding -> CircularProgressIndicator(
+                    Modifier.padding(horizontal = 24.dp).size(20.dp), strokeWidth = 2.dp,
+                )
+                else -> OutlinedButton(
+                    onClick = { actions.onAddFound(found) },
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    modifier = Modifier.semantics { contentDescription = "Añadir ${found.title}" },
+                ) { Text("+ Añadir", maxLines = 1) }
+            }
+        }
+    }
+}
+
+private fun YouTube.Found.subtitle() =
+    listOfNotNull(songCount(count.toInt()).takeIf { count > 0 }, author).joinToString(" · ")
+
+/** Una lista del buscador, antes de añadirla: sus primeras canciones. */
+fun LazyGridScope.peekItems(
+    peek: PlaylistsViewModel.Peek,
+    ui: PlaylistsUi,
+    onOpen: (Playlist) -> Unit,
+    actions: PlaylistActions,
+) {
+    val found = peek.list
+    val saved = ui.lists.firstOrNull { it.id == found.id }
+    item(span = { GridItemSpan(maxLineSpan) }) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            IconButton(onClick = { actions.onPeek(null) }) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Volver a los resultados")
+            }
+        }
+    }
+    item(span = { GridItemSpan(maxLineSpan) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StationCover(found.title, null, Modifier.size(92.dp), corner = 18.dp)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    found.title, style = MaterialTheme.typography.titleLarge,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    found.subtitle(), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+    item(span = { GridItemSpan(maxLineSpan) }) {
+        val adding = found.id in ui.search.adding
+        Button(
+            onClick = { if (saved != null) onOpen(saved) else actions.onAddFound(found) },
+            enabled = !adding,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).height(48.dp),
+        ) {
+            if (adding) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else Text(if (saved != null) "Ya la tienes: abrir" else "+ Añadir a Mis listas", maxLines = 1)
+        }
+    }
+    val tracks = peek.preview?.firstTracks?.take(PEEK_TRACKS)
+    item(span = { GridItemSpan(maxLineSpan) }) {
+        when {
+            peek.error != null -> Text(
+                peek.error, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall,
+            )
+            tracks == null -> Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) { CircularProgressIndicator() }
+            tracks.isEmpty() -> Text("No tiene canciones que se puedan poner.", style = MaterialTheme.typography.bodySmall)
+            else -> Text("Primeras canciones", style = MaterialTheme.typography.titleMedium)
+        }
+    }
+    items(tracks.orEmpty(), key = { "pk-" + it.videoId }, span = { GridItemSpan(maxLineSpan) }) { track ->
+        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            TrackCover(track.title, track.videoId, Modifier.size(52.dp), corner = 12.dp)
+            Spacer(Modifier.width(12.dp))
+            TitleAndSubtitle(
+                track.title,
+                listOfNotNull(track.artist, clock(track.durationSec * 1000).takeIf { track.durationSec > 0 })
+                    .joinToString(" · "),
+                isCurrent = false, isPlaying = false, Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+private const val PEEK_TRACKS = 20
 
 @Composable
 private fun PlaylistRow(
@@ -294,7 +471,7 @@ private fun EmptyPlaylists() {
         Text("Trae aquí tus listas", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(4.dp))
         Text(
-            "Pega el enlace de una lista de YouTube pública u oculta.",
+            "Búscalas aquí arriba o pega el enlace de una lista pública u oculta.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

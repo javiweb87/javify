@@ -47,7 +47,9 @@ object YouTube {
     data class Audio(val url: String, val key: String, val time: Long)
 
     /** Lo que se enseña antes de importar. [info] ya trae la primera página de canciones. */
-    class Preview(val id: String, val title: String, val count: Long, internal val info: PlaylistInfo)
+    class Preview(val id: String, val title: String, val count: Long, internal val info: PlaylistInfo) {
+        val firstTracks: List<Track> by lazy { info.relatedItems.mapNotNull(::track).distinctBy { it.videoId } }
+    }
 
     private val ready by lazy { NewPipe.init(HttpDownloader) }
     private val cache = ConcurrentHashMap<String, Audio>()
@@ -88,17 +90,20 @@ object YouTube {
             else Found(id, item.name, item.uploaderName?.ifBlank { null }, item.streamCount.coerceAtLeast(0))
         }.distinctBy { it.id }
 
+    private fun track(item: StreamInfoItem): Track? {
+        val videoId = videoId(item.url) ?: return null
+        // Los canales automáticos de los artistas se llaman «Artista - Topic».
+        val artist = item.uploaderName?.removeSuffix(" - Topic")?.ifBlank { null }
+        return Track(videoId, item.name, artist, item.duration)
+    }
+
     /** Carga todas las páginas (de 100 en 100). */
     fun import(preview: Preview, addedAt: Long, onProgress: (Int) -> Unit = {}): Playlist {
         val tracks = LinkedHashMap<String, Track>()
         fun add(items: List<StreamInfoItem>) {
             items.forEach { item ->
-                val videoId = videoId(item.url) ?: return@forEach
-                tracks.getOrPut(videoId) {
-                    // Los canales automáticos de los artistas se llaman «Artista - Topic».
-                    val artist = item.uploaderName?.removeSuffix(" - Topic")?.ifBlank { null }
-                    Track(videoId, item.name, artist, item.duration)
-                }
+                val track = track(item) ?: return@forEach
+                tracks.getOrPut(track.videoId) { track }
             }
             onProgress(tracks.size)
         }

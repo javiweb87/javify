@@ -64,6 +64,21 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
         val preview: YouTube.Preview? = null,
     )
 
+    /** Buscador de «Mis listas». */
+    data class SearchState(
+        val query: String = "",
+        val searching: Boolean = false,
+        /** Null mientras no haya respuesta. */
+        val results: List<YouTube.Found>? = null,
+        val error: String? = null,
+        /** Ids de las listas que se están añadiendo. */
+        val adding: Set<String> = emptySet(),
+        /** Lista abierta para ver sus canciones sin añadirla. */
+        val peek: Peek? = null,
+    )
+
+    data class Peek(val list: YouTube.Found, val preview: YouTube.Preview? = null, val error: String? = null)
+
     private val store = Playlists.get(app)
     val playlists = store.all
     val unavailable = store.unavailable
@@ -79,7 +94,14 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
 
+    private val _search = MutableStateFlow(SearchState())
+    val search: StateFlow<SearchState> = _search.asStateFlow()
+
     private var job: Job? = null
+    private var searchJob: Job? = null
+    private var peekJob: Job? = null
+    /** De dos en dos, para no saturar a YouTube. */
+    private val addGate = Semaphore(2)
 
     init {
         viewModelScope.launch { store.load() }
@@ -289,6 +311,93 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
                 _add.update { it.copy(imported = null, error = explain(e)) }
             }
         }
+    }
+
+    /** Busca listas en YouTube al dejar de escribir. Si se pega un enlace, abre «Añadir listas» con él. */
+    fun setQuery(text: String) {
+        // Pegado de golpe: al teclear un enlace letra a letra no debe saltar a medias.
+        val pasted = text.length - _search.value.query.length > 5
+        if (pasted && YouTubeLink.findAll(text).isNotEmpty()) {
+            setQuery("")
+            openAdd(text)
+            return
+        }
+        searchJob?.cancel()
+        val query = text.trim()
+        val previous = _search.value
+        if (query.isNotEmpty() && query == previous.query.trim() && previous.results != null) {
+            _search.update { it.copy(query = text) }
+            return
+        }
+        _search.update { it.copy(query = text, searching = query.isNotEmpty(), results = null, error = null) }
+        if (query.isEmpty()) return
+        searchJob = viewModelScope.launch {
+            delay(600)
+            try {
+                val found = runInterruptible(Dispatchers.IO) { YouTube.searchLists(query) }
+                _search.update { it.copy(searching = false, results = found) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude buscar listas", e)
+                _search.update { it.copy(searching = false, error = explainSearch(e)) }
+            }
+        }
+    }
+
+    /** Repite la búsqueda que ha fallado. */
+    fun retrySearch() = setQuery(_search.value.query)
+
+    /** Enseña las primeras canciones de una lista encontrada; con null, vuelve a los resultados. */
+    fun peek(list: YouTube.Found?) {
+        peekJob?.cancel()
+        _search.update { it.copy(peek = list?.let(::Peek)) }
+        if (list == null) return
+        peekJob = viewModelScope.launch {
+            val peek = try {
+                Peek(list, runInterruptible(Dispatchers.IO) { YouTube.preview(list.id).also { it.firstTracks } })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude leer ${list.id}", e)
+                Peek(list, error = explain(e))
+            }
+            _search.update { it.copy(peek = peek) }
+        }
+    }
+
+    /** Añade una lista encontrada con el buscador. */
+    fun addFound(found: YouTube.Found) {
+        if (found.id in _search.value.adding || isSaved(found.id)) return
+        _search.update { it.copy(adding = it.adding + found.id) }
+        val ready = _search.value.peek?.preview?.takeIf { it.id == found.id }
+        viewModelScope.launch {
+            _message.value = try {
+                val list = addGate.withPermit {
+                    runInterruptible(Dispatchers.IO) {
+                        YouTube.import(ready ?: YouTube.preview(found.id), System.currentTimeMillis())
+                    }
+                }
+                if (list.tracks.isEmpty()) {
+                    "«${found.title}» no tiene canciones que se puedan poner."
+                } else {
+                    store.save(list)
+                    "«${list.title}» añadida · ${songCount(list.tracks.size)}"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "No pude añadir ${found.id}", e)
+                explain(e)
+            } finally {
+                _search.update { it.copy(adding = it.adding - found.id) }
+            }
+        }
+    }
+
+    private fun explainSearch(e: Exception): String = when (e) {
+        is ReCaptchaException, is IOException -> explain(e)
+        else -> "No he podido buscar en YouTube. Inténtalo más tarde."
     }
 
     /** Vuelve a leer la lista de YouTube (canciones nuevas o quitadas). */

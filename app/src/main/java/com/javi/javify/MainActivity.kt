@@ -144,6 +144,7 @@ class MainActivity : ComponentActivity() {
                 val myLists by playlists.playlists.collectAsStateWithLifecycle()
                 val unavailable by playlists.unavailable.collectAsStateWithLifecycle()
                 val refreshing by playlists.refreshing.collectAsStateWithLifecycle()
+                val listSearch by playlists.search.collectAsStateWithLifecycle()
                 val addList by playlists.add.collectAsStateWithLifecycle()
                 val listMessage by playlists.message.collectAsStateWithLifecycle()
                 var openPlaylist by rememberSaveable { mutableStateOf<String?>(null) }
@@ -154,6 +155,10 @@ class MainActivity : ComponentActivity() {
                         onRefresh = playlists::refresh,
                         onRename = playlists::rename,
                         onDelete = { playlists.delete(it.id) },
+                        onSearch = playlists::setQuery,
+                        onRetrySearch = playlists::retrySearch,
+                        onPeek = playlists::peek,
+                        onAddFound = playlists::addFound,
                         onSkip = player::skipTrack,
                         onSeek = player::seekTo,
                         progress = player::progress,
@@ -199,7 +204,7 @@ class MainActivity : ComponentActivity() {
                     recents = recentStations,
                     songs = playedSongs,
                     onClearSongs = { lifecycleScope.launch { history.clearSongs() } },
-                    playlists = PlaylistsUi(myLists, unavailable, refreshing),
+                    playlists = PlaylistsUi(myLists, unavailable, refreshing, listSearch),
                     playlistActions = playlistActions,
                     openPlaylist = openPlaylist,
                     onPlaylistOpened = { openPlaylist = null },
