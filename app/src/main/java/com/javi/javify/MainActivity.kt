@@ -37,6 +37,7 @@ import com.javi.javify.ui.JavifyScreen
 import com.javi.javify.ui.JavifyTheme
 import com.javi.javify.ui.MainViewModel
 import com.javi.javify.ui.AddPlaylistSheet
+import com.javi.javify.ui.AddToListSheet
 import com.javi.javify.ui.PlaylistActions
 import com.javi.javify.ui.withListNames
 import com.javi.javify.ui.PlaylistsUi
@@ -159,6 +160,10 @@ class MainActivity : ComponentActivity() {
                         onRetrySearch = playlists::retrySearch,
                         onPeek = playlists::peek,
                         onAddFound = playlists::addFound,
+                        onSongsMode = playlists::setSongsMode,
+                        onPlaySong = { track -> player.playPlaylist(playlists.songQueue(), track.videoId) },
+                        onPick = playlists::pick,
+                        onRemoveTrack = playlists::removeFromList,
                         onSkip = player::skipTrack,
                         onSeek = player::seekTo,
                         progress = player::progress,
@@ -209,6 +214,16 @@ class MainActivity : ComponentActivity() {
                     openPlaylist = openPlaylist,
                     onPlaylistOpened = { openPlaylist = null },
                 )
+                val picking by playlists.picking.collectAsStateWithLifecycle()
+                picking?.let { track ->
+                    AddToListSheet(
+                        track = track,
+                        lists = myLists.filter { it.own },
+                        onAdd = { list -> playlists.addToList(list, track) },
+                        onCreate = { name -> playlists.createList(name, track) },
+                        onDismiss = { playlists.pick(null) },
+                    )
+                }
                 if (addList.open) {
                     AddPlaylistSheet(
                         state = addList,

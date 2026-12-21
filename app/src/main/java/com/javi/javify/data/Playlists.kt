@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 /** Una canción de una lista. El audio se busca justo antes de sonar, aquí solo van los datos. */
 data class Track(
@@ -32,6 +33,8 @@ data class Playlist(
     val addedAt: Long,
     /** Nombre puesto a mano, o null si usa el de YouTube. */
     val customTitle: String? = null,
+    /** Hecha por ti con canciones sueltas (no viene de una lista de YouTube). */
+    val own: Boolean = false,
 ) {
     val title: String get() = customTitle ?: youTubeTitle
 
@@ -117,6 +120,51 @@ class Playlists private constructor(context: Context) {
         }
     }
 
+    /** Cola de canciones del buscador: solo en memoria, para poder ponerlas sin guardarlas. */
+    @Volatile private var temp: Playlist? = null
+
+    fun setTemporary(list: Playlist) { temp = list }
+
+    /** Una lista guardada (o la del buscador). */
+    suspend fun find(id: String): Playlist? = temp?.takeIf { it.id == id } ?: load().firstOrNull { it.id == id }
+
+    /** Lista tuya nueva, vacía. */
+    suspend fun create(name: String): Playlist {
+        load()
+        val list = Playlist(
+            id = OWN_PREFIX + UUID.randomUUID().toString().take(8),
+            youTubeTitle = name.trim().take(80),
+            tracks = emptyList(),
+            addedAt = System.currentTimeMillis(),
+            own = true,
+        )
+        withContext(Dispatchers.IO) { mutex.withLock { write(list) } }
+        return list
+    }
+
+    /** Añade una canción al final de una lista tuya. False si ya estaba. */
+    suspend fun addTrack(listId: String, track: Track): Boolean {
+        load()
+        return withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val list = _all.value.firstOrNull { it.id == listId && it.own } ?: return@withLock false
+                if (list.tracks.any { it.videoId == track.videoId }) return@withLock false
+                write(list.copy(tracks = list.tracks + track))
+                true
+            }
+        }
+    }
+
+    suspend fun removeTrack(listId: String, videoId: String) {
+        load()
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val list = _all.value.firstOrNull { it.id == listId && it.own } ?: return@withLock
+                write(list.copy(tracks = list.tracks.filterNot { it.videoId == videoId }))
+            }
+        }
+    }
+
     fun markUnavailable(videoId: String) = _unavailable.update { it + videoId }
 
     private fun file(id: String) = File(dir, "$id.json")
@@ -125,6 +173,7 @@ class Playlists private constructor(context: Context) {
         .put("id", p.id)
         .put("title", p.youTubeTitle)
         .put("name", p.customTitle)
+        .put("own", p.own)
         .put("addedAt", p.addedAt)
         .put("tracks", JSONArray().apply {
             p.tracks.forEach { t ->
@@ -143,6 +192,7 @@ class Playlists private constructor(context: Context) {
             id = o.getString("id"),
             youTubeTitle = o.getString("title"),
             customTitle = o.optString("name").ifBlank { null },
+            own = o.optBoolean("own"),
             addedAt = o.getLong("addedAt"),
             tracks = (0 until array.length()).map { i ->
                 val t = array.getJSONObject(i)
@@ -153,6 +203,8 @@ class Playlists private constructor(context: Context) {
 
     companion object {
         private const val TAG = "Playlists"
+        const val OWN_PREFIX = "my-"
+        const val SEARCH_ID = "search"
         @Volatile private var instance: Playlists? = null
 
         fun get(context: Context): Playlists = instance ?: synchronized(this) {

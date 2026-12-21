@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.javi.javify.data.Playlist
 import com.javi.javify.data.Playlists
+import com.javi.javify.data.Track
 import com.javi.javify.data.YouTube
 import com.javi.javify.data.YouTubeLink
 import kotlinx.coroutines.CancellationException
@@ -67,10 +68,16 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
     /** Buscador de «Mis listas». */
     data class SearchState(
         val query: String = "",
+        /** Buscando canciones en vez de listas. */
+        val songsMode: Boolean = false,
         val searching: Boolean = false,
         /** Null mientras no haya respuesta. */
         val results: List<YouTube.Found>? = null,
+        val songs: List<Track>? = null,
         val error: String? = null,
+        /** Texto con el que se consiguieron [results] y [songs]. */
+        val resultsFor: String? = null,
+        val songsFor: String? = null,
         /** Ids de las listas que se están añadiendo. */
         val adding: Set<String> = emptySet(),
         /** Lista abierta para ver sus canciones sin añadirla. */
@@ -313,7 +320,7 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Busca listas en YouTube al dejar de escribir. Si se pega un enlace, abre «Añadir listas» con él. */
+    /** Busca en YouTube al dejar de escribir. Si se pega un enlace, abre «Añadir listas» con él. */
     fun setQuery(text: String) {
         // Pegado de golpe: al teclear un enlace letra a letra no debe saltar a medias.
         val pasted = text.length - _search.value.query.length > 5
@@ -322,31 +329,92 @@ class PlaylistsViewModel(app: Application) : AndroidViewModel(app) {
             openAdd(text)
             return
         }
+        _search.update { it.copy(query = text) }
+        runSearch(wait = 600)
+    }
+
+    /** Listas o canciones. */
+    fun setSongsMode(songs: Boolean) {
+        if (_search.value.songsMode == songs) return
+        _search.update { it.copy(songsMode = songs) }
+        runSearch(wait = 0)
+    }
+
+    private fun runSearch(wait: Long) {
         searchJob?.cancel()
-        val query = text.trim()
-        val previous = _search.value
-        if (query.isNotEmpty() && query == previous.query.trim() && previous.results != null) {
-            _search.update { it.copy(query = text) }
+        val state = _search.value
+        val query = state.query.trim()
+        val songs = state.songsMode
+        if (query.isEmpty() || (if (songs) state.songsFor else state.resultsFor) == query) {
+            _search.update { it.copy(searching = false, error = null) }
             return
         }
-        _search.update { it.copy(query = text, searching = query.isNotEmpty(), results = null, error = null) }
-        if (query.isEmpty()) return
+        _search.update {
+            if (songs) it.copy(searching = true, error = null, songs = null, songsFor = null)
+            else it.copy(searching = true, error = null, results = null, resultsFor = null)
+        }
         searchJob = viewModelScope.launch {
-            delay(600)
+            delay(wait)
             try {
-                val found = runInterruptible(Dispatchers.IO) { YouTube.searchLists(query) }
-                _search.update { it.copy(searching = false, results = found) }
+                if (songs) {
+                    val found = runInterruptible(Dispatchers.IO) { YouTube.searchSongs(query) }
+                    _search.update { it.copy(searching = false, songs = found, songsFor = query) }
+                } else {
+                    val found = runInterruptible(Dispatchers.IO) { YouTube.searchLists(query) }
+                    _search.update { it.copy(searching = false, results = found, resultsFor = query) }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "No pude buscar listas", e)
+                Log.w(TAG, "No pude buscar", e)
                 _search.update { it.copy(searching = false, error = explainSearch(e)) }
             }
         }
     }
 
     /** Repite la búsqueda que ha fallado. */
-    fun retrySearch() = setQuery(_search.value.query)
+    fun retrySearch() = runSearch(wait = 0)
+
+    /** Prepara las canciones encontradas como cola, para ponerlas sin guardarlas. Devuelve su id. */
+    fun songQueue(): String {
+        val state = _search.value
+        store.setTemporary(Playlist(Playlists.SEARCH_ID, "Búsqueda: ${state.songsFor.orEmpty()}", state.songs.orEmpty(), 0))
+        return Playlists.SEARCH_ID
+    }
+
+    /** Canción para la que está abierta la ventana «Añadir a…». */
+    private val _picking = MutableStateFlow<Track?>(null)
+    val picking: StateFlow<Track?> = _picking.asStateFlow()
+
+    fun pick(track: Track?) {
+        _picking.value = track
+    }
+
+    fun addToList(list: Playlist, track: Track) {
+        _picking.value = null
+        viewModelScope.launch {
+            _message.value = if (store.addTrack(list.id, track)) "Añadida a «${list.title}»"
+            else "Ya estaba en «${list.title}»"
+        }
+    }
+
+    /** Crea una lista tuya; con [track], ya la lleva dentro. */
+    fun createList(name: String, track: Track?) {
+        _picking.value = null
+        viewModelScope.launch {
+            val list = store.create(name)
+            if (track != null) store.addTrack(list.id, track)
+            _message.value = if (track != null) "Lista «${list.title}» creada con «${track.title}»"
+            else "Lista «${list.title}» creada"
+        }
+    }
+
+    fun removeFromList(list: Playlist, track: Track) {
+        viewModelScope.launch {
+            store.removeTrack(list.id, track.videoId)
+            _message.value = "Quitada de «${list.title}»"
+        }
+    }
 
     /** Enseña las primeras canciones de una lista encontrada; con null, vuelve a los resultados. */
     fun peek(list: YouTube.Found?) {

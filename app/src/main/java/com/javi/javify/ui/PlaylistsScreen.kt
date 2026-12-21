@@ -53,6 +53,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.focus.focusRequester
@@ -97,6 +99,12 @@ class PlaylistActions(
     val onRetrySearch: () -> Unit = {},
     val onPeek: (YouTube.Found?) -> Unit = {},
     val onAddFound: (YouTube.Found) -> Unit = {},
+    val onSongsMode: (Boolean) -> Unit = {},
+    /** Poner ya una canción del buscador (con las demás encontradas detrás). */
+    val onPlaySong: (Track) -> Unit = {},
+    /** Abrir «Añadir a…» para guardar una canción en una lista tuya. */
+    val onPick: (Track) -> Unit = {},
+    val onRemoveTrack: (Playlist, Track) -> Unit = { _, _ -> },
     val onSkip: (Int) -> Unit = {},
     val onSeek: (Long) -> Unit = {},
     val progress: () -> Pair<Long, Long> = { 0L to 0L },
@@ -174,6 +182,22 @@ private fun SearchField(query: String, onQuery: (String) -> Unit) {
 /** Resultados del buscador. */
 private fun LazyGridScope.searchItems(ui: PlaylistsUi, onOpen: (Playlist) -> Unit, actions: PlaylistActions) {
     val search = ui.search
+    item(key = "pl-mode", span = { GridItemSpan(maxLineSpan) }) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = !search.songsMode, onClick = { actions.onSongsMode(false) },
+                label = { Text("Listas") }, shape = CircleShape,
+            )
+            FilterChip(
+                selected = search.songsMode, onClick = { actions.onSongsMode(true) },
+                label = { Text("Canciones") }, shape = CircleShape,
+            )
+        }
+    }
+    if (search.songsMode) {
+        songItems(search, actions)
+        return
+    }
     item(key = "pl-status", span = { GridItemSpan(maxLineSpan) }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (search.searching) {
@@ -235,6 +259,117 @@ private fun LazyGridScope.searchItems(ui: PlaylistsUi, onOpen: (Playlist) -> Uni
                 ) { Text("+ Añadir", maxLines = 1) }
             }
         }
+    }
+}
+
+private fun LazyGridScope.songItems(search: PlaylistsViewModel.SearchState, actions: PlaylistActions) {
+    item(key = "pl-song-status", span = { GridItemSpan(maxLineSpan) }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (search.searching) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+            }
+            val count = search.songs?.size ?: 0
+            Text(
+                when {
+                    search.error != null -> search.error
+                    search.songs == null -> "Buscando en YouTube…"
+                    count == 0 -> "No he encontrado canciones. Prueba con otras palabras."
+                    else -> "▶ la pone ya · + la guarda en una lista tuya"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (search.error != null) MaterialTheme.colorScheme.secondary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            if (search.error != null) TextButton(onClick = actions.onRetrySearch) { Text("Reintentar") }
+        }
+    }
+    items(search.songs.orEmpty(), key = { "song-" + it.videoId }, span = { GridItemSpan(maxLineSpan) }) { track ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { actions.onPlaySong(track) }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TrackCover(track.title, track.videoId, Modifier.size(52.dp), corner = 12.dp)
+            Spacer(Modifier.width(12.dp))
+            TitleAndSubtitle(track.title, track.subtitle(), isCurrent = false, isPlaying = false, Modifier.weight(1f))
+            IconButton(onClick = { actions.onPlaySong(track) }) {
+                Icon(Icons.Rounded.PlayArrow, "Poner ${track.title}")
+            }
+            OutlinedIconButton(onClick = { actions.onPick(track) }) {
+                Icon(Icons.Rounded.Add, "Guardar ${track.title} en una lista", tint = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+}
+
+private fun Track.subtitle() =
+    listOfNotNull(artist, clock(durationSec * 1000).takeIf { durationSec > 0 }).joinToString(" · ")
+
+/** «Añadir a…»: elegir una lista tuya (o crear una) para guardar [track]. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddToListSheet(
+    track: Track,
+    lists: List<Playlist>,
+    onAdd: (Playlist) -> Unit,
+    onCreate: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var naming by remember { mutableStateOf(false) }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.padding(horizontal = 20.dp).navigationBarsPadding().padding(bottom = 16.dp)) {
+            Text("Añadir a…", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                listOfNotNull(track.title, track.artist).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(12.dp))
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                lists.forEach { list ->
+                    val inside = list.tracks.any { it.videoId == track.videoId }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onAdd(list) }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StationCover(list.title, null, Modifier.size(52.dp), corner = 12.dp)
+                        Spacer(Modifier.width(12.dp))
+                        TitleAndSubtitle(
+                            list.title,
+                            if (inside) "Ya está aquí" else songCount(list.tracks.size),
+                            isCurrent = false, isPlaying = false, Modifier.weight(1f), own = true,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = { naming = true }, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                Icon(Icons.Rounded.Add, null, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Nueva lista", style = MaterialTheme.typography.titleSmall)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                if (lists.isEmpty()) "Aún no tienes listas tuyas: crea la primera."
+                else "Solo salen tus listas: las de YouTube se quedan como están en YouTube.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (naming) {
+        NameDialog(
+            title = "Nueva lista", initial = "", hint = "Por ejemplo: Para el coche",
+            confirm = "Crear", onSave = onCreate, onDismiss = { naming = false },
+        )
     }
 }
 
@@ -326,7 +461,7 @@ private fun PlaylistRow(
     ) {
         StationCover(list.title, null, Modifier.size(56.dp), corner = 12.dp)
         Spacer(Modifier.width(12.dp))
-        TitleAndSubtitle(list.title, songCount(list.tracks.size), isCurrent, isPlaying, Modifier.weight(1f))
+        TitleAndSubtitle(list.title, songCount(list.tracks.size), isCurrent, isPlaying, Modifier.weight(1f), own = list.own)
         PlaylistMenu(list, refreshing, actions)
     }
 }
@@ -338,6 +473,7 @@ private fun TitleAndSubtitle(
     isCurrent: Boolean,
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
+    own: Boolean = false,
 ) {
     Column(modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -348,13 +484,32 @@ private fun TitleAndSubtitle(
             Text(
                 title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            if (own) {
+                Spacer(Modifier.width(6.dp))
+                OwnBadge()
+            }
         }
         Text(
             subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
+}
+
+/** Marca de las listas hechas por ti. */
+@Composable
+private fun OwnBadge() {
+    Text(
+        "TUYA",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    )
 }
 
 /** Renombrar, actualizar o quitar una lista. */
@@ -373,11 +528,13 @@ private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistA
                 open = false
                 rename = true
             })
-            DropdownMenuItem(text = { Text("Actualizar desde YouTube") }, onClick = {
-                open = false
-                actions.onRefresh(list)
-            })
-            DropdownMenuItem(text = { Text("Quitar de Javify") }, onClick = {
+            if (!list.own) {
+                DropdownMenuItem(text = { Text("Actualizar desde YouTube") }, onClick = {
+                    open = false
+                    actions.onRefresh(list)
+                })
+            }
+            DropdownMenuItem(text = { Text(if (list.own) "Borrar lista" else "Quitar de Javify") }, onClick = {
                 open = false
                 confirm = true
             })
@@ -389,13 +546,18 @@ private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistA
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("¿Quitar «${list.title}»?") },
-            text = { Text("Se quita solo de Javify. En YouTube no se toca nada.") },
+            title = { Text(if (list.own) "¿Borrar «${list.title}»?" else "¿Quitar «${list.title}»?") },
+            text = {
+                Text(
+                    if (list.own) "Se borra con las canciones que guardaste en ella."
+                    else "Se quita solo de Javify. En YouTube no se toca nada."
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirm = false
                     actions.onDelete(list)
-                }) { Text("Quitar") }
+                }) { Text(if (list.own) "Borrar" else "Quitar") }
             },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancelar") } },
         )
@@ -404,27 +566,49 @@ private fun PlaylistMenu(list: Playlist, refreshing: Boolean, actions: PlaylistA
 
 @Composable
 private fun RenameDialog(list: Playlist, onRename: (String) -> Unit, onDismiss: () -> Unit) {
+    NameDialog(
+        title = "Cambiar nombre",
+        initial = list.title,
+        hint = if (list.own) null else "Solo cambia en Javify, no en YouTube.",
+        confirm = "Guardar",
+        onSave = onRename,
+        onDismiss = onDismiss,
+        onReset = if (!list.own && list.customTitle != null) ({ onRename("") }) else null,
+    )
+}
+
+@Composable
+private fun NameDialog(
+    title: String,
+    initial: String,
+    hint: String?,
+    confirm: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onReset: (() -> Unit)? = null,
+) {
     // Todo seleccionado: al escribir se sustituye el nombre anterior.
     var text by rememberSaveable(stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(list.title, TextRange(0, list.title.length)))
+        mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length)))
     }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val save = {
         if (text.text.isNotBlank()) {
-            onRename(text.text)
+            onSave(text.text)
             onDismiss()
         }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Cambiar nombre") },
+        title = { Text(title) },
         text = {
             Column {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { if (it.text.length <= MAX_NAME || it.text.length < text.text.length) text = it },
                     singleLine = true,
+                    placeholder = { if (initial.isEmpty() && hint != null) Text(hint) },
                     shape = RoundedCornerShape(16.dp),
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done,
@@ -432,21 +616,22 @@ private fun RenameDialog(list: Playlist, onRename: (String) -> Unit, onDismiss: 
                     keyboardActions = KeyboardActions(onDone = { save() }),
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Solo cambia en Javify, no en YouTube.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (list.customTitle != null) {
+                if (hint != null && initial.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        hint, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (onReset != null) {
                     TextButton(onClick = {
-                        onRename("")
+                        onReset()
                         onDismiss()
                     }) { Text("Volver al nombre de YouTube") }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = save, enabled = text.text.isNotBlank()) { Text("Guardar") } },
+        confirmButton = { TextButton(onClick = save, enabled = text.text.isNotBlank()) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
     )
 }
@@ -502,8 +687,10 @@ fun LazyGridScope.playlistDetailItems(
                     list.title, style = MaterialTheme.typography.titleLarge,
                     maxLines = 3, overflow = TextOverflow.Ellipsis,
                 )
+                if (list.own) OwnBadge()
                 Text(
-                    "${songCount(list.tracks.size)} · ${longDuration(list.durationSec)}",
+                    if (list.tracks.isEmpty()) songCount(0)
+                    else "${songCount(list.tracks.size)} · ${longDuration(list.durationSec)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -512,12 +699,12 @@ fun LazyGridScope.playlistDetailItems(
     }
     item(span = { GridItemSpan(maxLineSpan) }) {
         Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = { actions.onPlay(list, null, false) }, Modifier.weight(1f).height(48.dp)) {
+            Button(onClick = { actions.onPlay(list, null, false) }, Modifier.weight(1f).height(48.dp), enabled = list.tracks.isNotEmpty()) {
                 Icon(Icons.Rounded.PlayArrow, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Reproducir", maxLines = 1)
             }
-            OutlinedButton(onClick = { actions.onPlay(list, null, true) }, Modifier.weight(1f).height(48.dp)) {
+            OutlinedButton(onClick = { actions.onPlay(list, null, true) }, Modifier.weight(1f).height(48.dp), enabled = list.tracks.isNotEmpty()) {
                 Icon(Icons.Rounded.Shuffle, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Aleatorio", maxLines = 1)
@@ -527,6 +714,14 @@ fun LazyGridScope.playlistDetailItems(
     player.error?.takeIf { player.track != null }?.let { message ->
         item(span = { GridItemSpan(maxLineSpan) }) {
             Text(message, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (list.tracks.isEmpty()) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Text(
+                "Aún no tiene canciones. Búscalas arriba de «Mis listas», en «Canciones», y tócales el +.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
     items(list.tracks, key = { "t-" + it.videoId }, span = { GridItemSpan(maxLineSpan) }) { track ->
@@ -550,6 +745,28 @@ fun LazyGridScope.playlistDetailItems(
                     .joinToString(" · "),
                 isCurrent, player.isPlaying, Modifier.weight(1f),
             )
+            TrackMenu(list, track, actions)
+        }
+    }
+}
+
+/** ⋮ de cada canción: guardarla en una lista tuya o quitarla de la tuya. */
+@Composable
+private fun TrackMenu(list: Playlist, track: Track, actions: PlaylistActions) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) { Icon(Icons.Rounded.MoreVert, "Opciones de ${track.title}") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text(if (list.own) "Añadir a otra lista" else "Añadir a una lista tuya") }, onClick = {
+                open = false
+                actions.onPick(track)
+            })
+            if (list.own) {
+                DropdownMenuItem(text = { Text("Quitar de esta lista") }, onClick = {
+                    open = false
+                    actions.onRemoveTrack(list, track)
+                })
+            }
         }
     }
 }

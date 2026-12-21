@@ -83,6 +83,18 @@ object YouTube {
         return found(SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems)
     }
 
+    /** Canciones que salen al buscar [query] (las de YouTube Music; si no hay, vídeos). */
+    fun searchSongs(query: String): List<Track> {
+        ready
+        fun search(filter: String): List<Track> {
+            val handler = ServiceList.YouTube.searchQHFactory.fromQuery(query, listOf(filter), "")
+            return SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems
+                .filterIsInstance<StreamInfoItem>().mapNotNull(::track).distinctBy { it.videoId }
+        }
+        return search(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS)
+            .ifEmpty { search(YoutubeSearchQueryHandlerFactory.VIDEOS) }
+    }
+
     private fun found(items: List<InfoItem>): List<Found> =
         items.filterIsInstance<PlaylistInfoItem>().mapNotNull { item ->
             val id = Regex("[?&]list=([A-Za-z0-9_-]{10,})").find(item.url)?.groupValues?.get(1)

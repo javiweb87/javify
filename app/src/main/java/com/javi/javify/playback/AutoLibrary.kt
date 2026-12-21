@@ -16,6 +16,7 @@ import com.google.common.util.concurrent.SettableFuture
 import com.javi.javify.data.Favorites
 import com.javi.javify.data.Genre
 import com.javi.javify.data.History
+import com.javi.javify.data.Playlist
 import com.javi.javify.data.Playlists
 import com.javi.javify.data.Station
 import com.javi.javify.data.StationRepository
@@ -30,7 +31,7 @@ import java.util.concurrent.ConcurrentHashMap
  *   Javify (Android Auto enseña cada carpeta de aquí como una pestaña; caben 4 como mucho)
  *   ├── Favoritas
  *   ├── Recientes
- *   ├── Mis listas (las importadas de YouTube, cada una con sus canciones)
+ *   ├── Mis listas (las importadas de YouTube: «Aleatorio» y luego sus canciones)
  *   └── Secciones
  *       └── Radios de España, Lofi, Rock… (las de la app)
  *
@@ -106,8 +107,11 @@ class AutoLibrary(
         val future = SettableFuture.create<LibraryResult<MediaItem>>()
         scope.launch {
             val track = TrackId.parse(mediaId)
-            val item = if (track != null) {
-                playlists.load().firstOrNull { it.id == track.playlistId }?.let { list ->
+            val shuffleOf = mediaId.removePrefix(SHUFFLE_PREFIX).takeIf { mediaId.startsWith(SHUFFLE_PREFIX) }
+            val item = if (shuffleOf != null) {
+                playlists.find(shuffleOf)?.let(::shuffleItem)
+            } else if (track != null) {
+                playlists.find(track.playlistId)?.let { list ->
                     list.tracks.firstOrNull { it.videoId == track.videoId }?.let { trackMediaItem(list, it) }
                 }
             } else find(mediaId)?.let { stationMediaItem(it, withUri = true) }
@@ -128,11 +132,25 @@ class AutoLibrary(
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
         val request = mediaItems.singleOrNull()
+        // «Aleatorio» del coche: la lista entera desordenada, empezando por una canción al azar.
+        val shuffleOf = request?.mediaId?.takeIf { it.startsWith(SHUFFLE_PREFIX) }?.removePrefix(SHUFFLE_PREFIX)
+        if (shuffleOf != null) {
+            val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+            scope.launch {
+                val list = playlists.find(shuffleOf)
+                if (list == null || list.tracks.isEmpty()) {
+                    future.setException(UnsupportedOperationException("Lista no encontrada"))
+                } else {
+                    future.set(prepare(mediaSession, list.tracks.shuffled().map { trackMediaItem(list, it) }, 0))
+                }
+            }
+            return future
+        }
         val id = TrackId.parse(request?.mediaId)
             ?: return super.onSetMediaItems(mediaSession, controller, mediaItems, startIndex, startPositionMs)
         val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
         scope.launch {
-            val list = playlists.load().firstOrNull { it.id == id.playlistId }
+            val list = playlists.find(id.playlistId)
             if (list == null || list.tracks.isEmpty()) {
                 future.setException(UnsupportedOperationException("Lista no encontrada"))
                 return@launch
@@ -198,10 +216,25 @@ class AutoLibrary(
         parentId.startsWith(PLAYLIST_PREFIX) -> {
             val id = parentId.removePrefix(PLAYLIST_PREFIX)
             val list = playlists.load().firstOrNull { it.id == id }
-            list?.tracks.orEmpty().take(MAX_TRACKS).map { trackMediaItem(list!!, it) }
+            if (list == null || list.tracks.isEmpty()) emptyList()
+            else listOf(shuffleItem(list)) + list.tracks.take(MAX_TRACKS).map { trackMediaItem(list, it) }
         }
         else -> null
     }
+
+    /** Primera fila de cada lista en el coche: ponerla entera en aleatorio. */
+    private fun shuffleItem(list: Playlist): MediaItem = MediaItem.Builder()
+        .setMediaId(SHUFFLE_PREFIX + list.id)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle("Aleatorio")
+                .setArtist("${list.tracks.size} canciones de ${list.title} al azar")
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                .build()
+        )
+        .build()
 
     private suspend fun stationItems(parentId: String): List<MediaItem> {
         val stations = stationsOf(parentId)
@@ -257,6 +290,7 @@ class AutoLibrary(
         const val SECTIONS = "sections"
         const val PLAYLISTS = "playlists"
         const val PLAYLIST_PREFIX = "playlist:"
+        const val SHUFFLE_PREFIX = "shuffle:"
         /** Canciones que se enseñan en el coche (al poner una, la cola lleva la lista entera). */
         const val MAX_TRACKS = 200
         const val GENRE_PREFIX = "genre:"
